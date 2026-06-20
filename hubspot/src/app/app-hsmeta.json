@@ -1,0 +1,31 @@
+{
+  "uid": "lead_duplicate_check_app",
+  "type": "app",
+  "config": {
+    "description": "Reads HubSpot contacts and subscribes to contact events for the external lead duplicate check service.",
+    "name": "Lead Duplicate Check",
+    "distribution": "private",
+    "auth": {
+      "type": "static",
+      "requiredScopes": [
+        "oauth",
+        "crm.objects.contacts.read"
+      ],
+      "optionalScopes": [],
+      "conditionallyRequiredScopes": []
+    },
+    "permittedUrls": {
+      "fetch": [
+        "https://api.hubapi.com"
+      ],
+      "iframe": [],
+      "img": []
+    },
+    "support": {
+      "supportEmail": "your-email@example.com",
+      "documentationUrl": "https://your-service.up.railway.app",
+      "supportUrl": "https://your-service.up.railway.app",
+      "supportPhone": "+18005555555"
+    }
+  }
+}
