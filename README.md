@@ -1,115 +1,75 @@
-# DAA Dubletten-Prüf-Service (AcmeCo)
+# Lead Duplicate Check Service
 
-Eigenständiger FastAPI-Service, der als **synchroner Dubletten-Prüf-Endpoint** für
-unseren Lead-Lieferanten **DAA** dient. Der Service pflegt eine eigene, ausschließlich
-dem schnellen Lookup dienende Tabelle und hält sie über HubSpot-Backfill und Echtzeit-
-Webhooks mit HubSpot (System of Record) konsistent.
+A FastAPI microservice that acts as a **synchronous duplicate-detection endpoint** for an external lead provider. Before selling a lead, the provider sends a webhook containing hashed contact data. This service responds with `200 OK` (unknown lead) or `409 Conflict` (duplicate detected) — within a hard **40-second SLA**.
 
-## Was macht der Service?
+## Problem → Solution → Result
 
-DAA schickt **vor** dem Lead-Verkauf einen synchronen Webhook mit SHA1-Hashes von
-Telefon und E-Mail. Wir antworten:
+Lead providers sell the same contact to multiple buyers. This service prevents paying for duplicates by maintaining a lightning-fast local lookup table, kept in sync with HubSpot in real time. Because the check must complete in under 40 seconds or the provider sells the lead anyway, every lookup is a pure local DB hit — no external API calls on the hot path.
 
-- **200 OK** = Lead unbekannt → DAA verkauft ihn an uns.
-- **409 Conflict** = Lead bereits bekannt → DAA storniert (+ wir geben die
-  entschlüsselten Originalwerte der matchenden Felder zurück).
+## Architecture
 
-Die Antwort muss in **unter 40 Sekunden** erfolgen, sonst Timeout → DAA verkauft
-trotzdem. Der DAA-Check ist daher ein reiner lokaler DB-Lookup ohne externe Aufrufe.
+```
+┌─────────────────┐   POST /check-duplicate        ┌──────────────────────┐
+│  Lead Provider  │ ── SHA1(phone), SHA1(email) ──▶ │  FastAPI Service     │
+│                 │ ◀── 200 OK / 409 Conflict ────── │                      │
+└─────────────────┘                                 │  ┌────────────────┐  │
+                                                    │  │  lead_hashes   │  │
+┌─────────────────┐   POST /hubspot/contact-sync    │  │  (Postgres)    │  │
+│    HubSpot      │ ── create / update / delete ──▶ │  │  phone_hash ◀──┼── lookup
+│  (Source of     │                                 │  │  email_hash    │  │
+│   Truth)        │                                 │  │  phone_enc  ───┼── decrypt on 409
+└─────────────────┘                                 │  └────────────────┘  │
+         │                                          └──────────────────────┘
+         └── scripts/backfill.py  (one-time initial load) ──────────────────▲
+```
 
-> **Signatur (X-DAA-Signature):** DAA signiert den Request per HMAC-SHA1 über den
-> rohen Body — **nur wenn** im DAA-Kundenadminbereich ein Secret hinterlegt ist. Das
-> Secret ist bei DAA **optional**: ist `DAA_WEBHOOK_SECRET` leer, akzeptiert der Service
-> auch unsignierte Requests (und loggt eine WARNING). **Empfehlung:** ein Secret setzen,
-> da der 409-Body Klartext-PII (Telefon/E-Mail) zurückgibt — ohne Signatur könnte ein
-> Dritter mit der URL + einem gültigen Hash diese Werte abrufen.
->
-> Normalisierung, Hashes und HMAC-Berechnung sind gegen die offiziellen DAA-Beispielwerte
-> (Doku V1.1) als Tests abgesichert (`tests/test_normalize.py`, `tests/test_security.py`).
+**Three data flows:**
+1. **Sync check** (latency-critical): `POST /check-duplicate` → hash lookup → 200/409
+2. **Initial load** (one-time): `scripts/backfill.py` loads all existing HubSpot contacts
+3. **Live sync** (real-time): HubSpot webhook → `POST /hubspot/contact-sync` → update table
 
-## Architektur (drei Datenflüsse)
+**GDPR-compliant storage** — no plaintext persisted. Each row stores:
+- `phone_hash`, `email_hash`: SHA1 hex, indexed — used exclusively for lookups
+- `phone_enc`, `email_enc`: Fernet-encrypted plaintext — decrypted only to return matching values in the 409 body
 
-1. **DAA-Check** (synchron, latenzkritisch): `POST /daa/check-duplicate` → Lookup in
-   `lead_hashes` → 200/409.
-2. **Initial-Load** (einmalig): `scripts/backfill.py` lädt alle bestehenden HubSpot-
-   Kontakte in die Tabelle.
-3. **Laufender Sync** (Echtzeit): HubSpot-Webhook → `POST /hubspot/contact-sync` →
-   Tabelle aktualisieren (create/update/delete).
+## Tech Stack
 
-## Datenhaltung & Verschlüsselung
+- **Python 3.12** · **FastAPI** · **SQLAlchemy async** (asyncpg)
+- **PostgreSQL** with Alembic migrations
+- **Fernet** symmetric encryption (`cryptography` library)
+- **HMAC-SHA1** webhook signature verification
+- **Docker** · **Railway** deployment
+- **HubSpot API** (CRM sync via private app)
+- **pytest** with SQLite in-memory for tests (no Docker needed for CI)
 
-Wir speichern **keinen rohen Klartext** (DSGVO). Pro Eintrag in `lead_hashes`:
-
-- `phone_hash`, `email_hash`: SHA1 (lowercase hex), **indexiert** — ausschließlich für
-  den Lookup. Es wird **immer** über diese Spalten gesucht.
-- `phone_enc`, `email_enc`: der Klartext **Fernet-verschlüsselt** (`cryptography`,
-  Key aus ENV `FERNET_KEY`). Dient **nur** dazu, im 409-Fall den ungehashten
-  Originalwert an DAA zurückzugeben.
-
-> **Fernet ist nicht-deterministisch** (zufälliges IV pro Verschlüsselung). Über die
-> `_enc`-Spalten kann **nicht** gesucht werden — Suche läuft immer über die Hash-Spalte,
-> Entschlüsselung nur zur Ausgabe der matchenden Felder im 409-Body.
-
-> **Key-Risiko:** Der `FERNET_KEY` liegt ausschließlich in der ENV — nie in DB, Repo
-> oder Logs. **Key-Verlust = alle `_enc`-Werte unbrauchbar** (der Lookup über Hashes
-> funktioniert weiter, aber der 409-Body kann keine Originalwerte mehr liefern).
-
-## Normalisierung (kritisch)
-
-Der Hash matcht nur bei **exakt identischer Normalisierung** wie bei DAA. Es gibt **eine**
-zentrale Funktion ([app/normalize.py](app/normalize.py)), die überall verwendet wird:
-
-- Telefon → E.164 (`phonenumbers`, Default-Region `DE`) → SHA1.
-- E-Mail → `strip().lower()` → SHA1.
-
-## Lokales Setup
+## Local Setup
 
 ```bash
-uv sync                       # venv + Abhängigkeiten
-cp .env.example .env          # ENV befüllen
-uv run pytest                 # Tests
+uv sync
+cp .env.example .env   # fill in your values
+uv run pytest          # run tests
 uv run uvicorn app.main:app --reload
 ```
 
-`GET /health` muss `200` liefern.
+`GET /health` must return `200`.
 
-### FERNET_KEY generieren
+### Generate a Fernet key
 
 ```bash
 uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-### Tests
-
-Tests laufen gegen eine in-memory **SQLite** (kein Postgres/Docker nötig):
-
-```bash
-uv run pytest
-```
-
-## Backfill (Initial-Load)
+### Initial HubSpot backfill
 
 ```bash
 uv run python -m scripts.backfill
 ```
 
-Idempotent und wiederaufnehmbar (Upsert über `hubspot_contact_id`).
+Idempotent and resumable (upsert on `hubspot_contact_id`).
 
-## HubSpot-Integration
+## Key Design Decisions
 
-Die HubSpot-App wird über die **CLI-/Projekt-Plattform** verwaltet (`hubspot/`-Verzeichnis,
-`hs project upload`). Schritt-für-Schritt: [docs/HUBSPOT_SETUP.md](docs/HUBSPOT_SETUP.md).
-
-## Railway-Deploy
-
-1. AcmeCo-Instanz: Postgres-Service anlegen → `DATABASE_URL`.
-2. ENV-Variablen setzen (siehe [.env.example](.env.example)), inkl. frisch generiertem
-   `FERNET_KEY`.
-3. Service deployen (Dockerfile). `GET /health` prüfen.
-4. Alembic-Migration ausführen.
-5. Erst danach HubSpot-Webhook-`targetUrl` auf die Railway-URL setzen.
-
-## DSGVO
-
-Diese Tabelle ist eine personenbezogene Datenhaltung außerhalb HubSpot. Details,
-Löschkonzept und Design-Annahmen: [docs/DSGVO.md](docs/DSGVO.md).
+- **Hash-only lookup on the hot path** — the 40s timeout makes any external call impossible. The local table exists solely for sub-millisecond hash lookups.
+- **Conservative duplicate logic** — phone OR email match → duplicate. Slightly over-blocks, never misses a known contact.
+- **Single normalisation source** — `app/normalize.py` is the one place where phone (E.164, region DE) and email (trim + lowercase) normalisation happens. Tested against the lead provider's official example vectors.
+- **Fernet is non-deterministic** — encrypted columns cannot be searched; lookups always go through the hash columns.
